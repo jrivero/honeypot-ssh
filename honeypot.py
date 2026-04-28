@@ -329,6 +329,9 @@ class FakeShell:
         self._cwd = "/root" if username == "root" else "/home/ubuntu"
         self._hostname = "web-prod-01"
         self._running = True
+        self._history: list[str] = []
+        self._history_idx: int = -1
+        self._esc_state: int = 0  # 0=normal, 1=ESC, 2=ESC[
 
     # ------------------------------------------------------------------
     def run_exec(self, command: str) -> None:
@@ -367,17 +370,60 @@ class FakeShell:
                 break
             for byte in data:
                 ch = chr(byte)
+
+                # Escape sequence state machine
+                if self._esc_state == 1:
+                    if ch == "[":
+                        self._esc_state = 2
+                    else:
+                        self._esc_state = 0
+                    continue
+                if self._esc_state == 2:
+                    self._esc_state = 0
+                    if ch == "A":  # up arrow
+                        if self._history:
+                            if self._history_idx == -1:
+                                self._history_idx = len(self._history) - 1
+                            elif self._history_idx > 0:
+                                self._history_idx -= 1
+                            buf = self._history[self._history_idx]
+                            self._write("\r\033[2K")
+                            self._prompt()
+                            self._write(buf)
+                    elif ch == "B":  # down arrow
+                        if self._history_idx != -1:
+                            if self._history_idx < len(self._history) - 1:
+                                self._history_idx += 1
+                                buf = self._history[self._history_idx]
+                            else:
+                                self._history_idx = -1
+                                buf = ""
+                            self._write("\r\033[2K")
+                            self._prompt()
+                            self._write(buf)
+                    elif ch == "C":  # right arrow — ignore
+                        pass
+                    elif ch == "D":  # left arrow — ignore
+                        pass
+                    continue
+
                 if ch in ("\r", "\n"):
                     self._write("\r\n")
                     line = buf.strip()
                     buf = ""
+                    self._history_idx = -1
                     if line:
+                        if not self._history or self._history[-1] != line:
+                            self._history.append(line)
                         self._handle_line(line)
                     if self._running:
                         self._prompt()
+                elif byte == 27:  # ESC
+                    self._esc_state = 1
                 elif byte == 3:  # Ctrl+C
                     self._write("^C\r\n")
                     buf = ""
+                    self._history_idx = -1
                     if self._running:
                         self._prompt()
                 elif byte == 4:  # Ctrl+D
@@ -388,6 +434,8 @@ class FakeShell:
                     if buf:
                         buf = buf[:-1]
                         self._write("\b \b")
+                elif byte == 9:  # TAB
+                    buf = self._tab_complete(buf)
                 else:
                     buf += ch
                     self._write(ch)
@@ -405,6 +453,83 @@ class FakeShell:
         self._write(f"\033[01;32m{user}@{self._hostname}\033[00m:\033[01;34m{self._cwd}\033[00m{sigil} ")
 
     # ------------------------------------------------------------------
+    _ALL_COMMANDS = [
+        "ls", "dir", "cat", "more", "less", "head", "tail", "grep", "find",
+        "pwd", "cd", "mkdir", "touch", "rm", "cp", "mv", "chmod", "chown",
+        "ln", "stat", "file", "wc",
+        "whoami", "id", "w", "who", "last", "passwd", "useradd", "adduser",
+        "uname", "hostname", "uptime", "date", "df", "free", "du",
+        "ps", "top", "htop", "kill", "killall", "pkill",
+        "ifconfig", "ip", "netstat", "ss", "nc", "ncat", "netcat", "nmap",
+        "ping", "traceroute", "ssh", "scp", "rsync",
+        "echo", "printf", "env", "export", "printenv", "history",
+        "bash", "sh", "python", "python3", "perl", "ruby", "node",
+        "man", "which", "whereis", "clear", "exit", "logout",
+        "wget", "curl", "apt", "apt-get", "yum", "dnf", "pip", "pip3", "npm",
+        "tar", "unzip", "zip", "gzip", "gunzip",
+        "systemctl", "service", "crontab",
+        "nano", "vim", "vi", "cat",
+        "sudo", "su",
+    ]
+
+    def _tab_complete(self, buf: str) -> str:
+        parts = buf.split(" ")
+        if len(parts) == 1:
+            # Complete command name
+            prefix = parts[0]
+            matches = [c for c in self._ALL_COMMANDS if c.startswith(prefix)]
+        else:
+            # Complete path (last token)
+            prefix = parts[-1]
+            matches = self._complete_path(prefix)
+
+        if not matches:
+            return buf  # no match — do nothing
+
+        if len(matches) == 1:
+            # Single match: fill it in
+            completed = matches[0]
+            if len(parts) == 1:
+                suffix = completed[len(prefix):]
+                self._write(suffix + " ")
+                return buf + suffix + " "
+            else:
+                suffix = completed[len(prefix):]
+                self._write(suffix)
+                return buf + suffix
+        else:
+            # Multiple matches: show on new line, reprint prompt + buf
+            common = os.path.commonprefix(matches)
+            extra = common[len(prefix):]
+            new_buf = buf + extra
+            if extra:
+                self._write(extra)
+            else:
+                self._write("\r\n" + "  ".join(sorted(matches)) + "\r\n")
+                self._prompt()
+                self._write(new_buf)
+            return new_buf
+
+    def _complete_path(self, prefix: str) -> list[str]:
+        if prefix.startswith("/"):
+            base_dir = os.path.dirname(prefix) or "/"
+            stem = os.path.basename(prefix)
+        else:
+            base_dir = self._cwd
+            stem = prefix
+
+        candidates: list[str] = []
+        for path in list(FAKE_FS.keys()) + list(FAKE_DIRS):
+            parent = os.path.dirname(path)
+            name = os.path.basename(path)
+            if parent == base_dir and name.startswith(stem):
+                if prefix.startswith("/"):
+                    candidates.append(path if path in FAKE_DIRS else path)
+                else:
+                    candidates.append(name + ("/" if path in FAKE_DIRS else ""))
+        return candidates
+
+    # ------------------------------------------------------------------
     def _handle_line(self, line: str) -> None:
         self._logger.log(
             "command",
@@ -416,6 +541,62 @@ class FakeShell:
         parts = line.split()
         if not parts:
             return
+
+        # Parse output redirection (> and >>)
+        redirect_path: str | None = None
+        redirect_append = False
+        if ">>" in parts:
+            idx = parts.index(">>")
+            if idx + 1 < len(parts):
+                redirect_path = _resolve_path(self._cwd, parts[idx + 1])
+                redirect_append = True
+            parts = parts[:idx]
+        elif ">" in parts:
+            idx = parts.index(">")
+            if idx + 1 < len(parts):
+                redirect_path = _resolve_path(self._cwd, parts[idx + 1])
+            parts = parts[:idx]
+        else:
+            # Handle inline redirect like "cmd>file" or "cmd >>file"
+            for i, p in enumerate(parts):
+                if ">>" in p and not p.startswith(">"):
+                    left, right = p.split(">>", 1)
+                    redirect_append = True
+                    redirect_path = _resolve_path(self._cwd, right) if right else None
+                    parts = parts[:i] + ([left] if left else []) + parts[i+1:]
+                    if not redirect_path and i + 1 < len(parts):
+                        redirect_path = _resolve_path(self._cwd, parts[i])
+                        parts = parts[:i]
+                    break
+                elif p.startswith(">>"):
+                    redirect_append = True
+                    rest = p[2:]
+                    redirect_path = _resolve_path(self._cwd, rest) if rest else None
+                    parts = parts[:i] + parts[i+1:]
+                    if not redirect_path and i < len(parts):
+                        redirect_path = _resolve_path(self._cwd, parts[i])
+                        parts = parts[:i]
+                    break
+                elif ">" in p and not p.startswith(">"):
+                    left, right = p.split(">", 1)
+                    redirect_path = _resolve_path(self._cwd, right) if right else None
+                    parts = parts[:i] + ([left] if left else []) + parts[i+1:]
+                    if not redirect_path and i + 1 < len(parts):
+                        redirect_path = _resolve_path(self._cwd, parts[i])
+                        parts = parts[:i]
+                    break
+                elif p.startswith(">"):
+                    rest = p[1:]
+                    redirect_path = _resolve_path(self._cwd, rest) if rest else None
+                    parts = parts[:i] + parts[i+1:]
+                    if not redirect_path and i < len(parts):
+                        redirect_path = _resolve_path(self._cwd, parts[i])
+                        parts = parts[:i]
+                    break
+
+        if not parts:
+            return
+
         cmd = parts[0]
         args = parts[1:]
 
@@ -424,9 +605,14 @@ class FakeShell:
             self._write("[sudo] password for ubuntu: ")
             time.sleep(1.5)
             self._write("\r\n")
-            # re-dispatch without sudo
             cmd = args[0]
             args = args[1:]
+
+        # Capture output if redirect requested
+        if redirect_path is not None:
+            captured: list[str] = []
+            orig_write = self._write
+            self._write = lambda t: captured.append(t)  # type: ignore[method-assign]
 
         dispatch = {
             "ls": self._cmd_ls,
@@ -514,11 +700,24 @@ class FakeShell:
         if handler:
             handler(args)
         else:
-            # Check if looks like path execution
             if cmd.startswith("./") or cmd.startswith("/"):
                 self._write(f"bash: {cmd}: Permission denied\r\n")
             else:
                 self._write(f"{cmd}: command not found\r\n")
+
+        # Flush redirect
+        if redirect_path is not None:
+            self._write = orig_write  # type: ignore[method-assign]
+            content = "".join(captured).replace("\r\n", "\n")
+            if redirect_append:
+                FAKE_FS[redirect_path] = FAKE_FS.get(redirect_path, "") + content
+            else:
+                FAKE_FS[redirect_path] = content
+            parent = os.path.dirname(redirect_path) or "/"
+            name = os.path.basename(redirect_path)
+            entries = DIR_CONTENTS.setdefault(parent, [])
+            if not any(e[2] == name for e in entries):
+                entries.append(("-rw-r--r--", self._username or "ubuntu", name))
 
     # ------------------------------------------------------------------
     # Helpers
@@ -662,11 +861,17 @@ class FakeShell:
         self._write(FAKE_SS)
 
     def _cmd_echo(self, args: list[str]) -> None:
-        text = " ".join(args)
+        flag_args = [a for a in args if a.startswith("-")]
+        text_args = [a for a in args if not a.startswith("-")]
+        text = " ".join(text_args)
+        # strip surrounding quotes
+        if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+            text = text[1:-1]
         # basic variable expansion
         for k, v in FAKE_ENV.items():
             text = text.replace(f"${k}", v).replace(f"${{{k}}}", v)
-        self._write(text + "\r\n")
+        newline = "\r\n" if "-n" not in flag_args else ""
+        self._write(text + newline)
 
     def _cmd_env(self, args: list[str]) -> None:
         for k, v in FAKE_ENV.items():
@@ -709,6 +914,11 @@ class FakeShell:
             path = _resolve_path(self._cwd, fname)
             if path not in FAKE_FS:
                 FAKE_FS[path] = ""
+                parent = os.path.dirname(path) or "/"
+                name = os.path.basename(path)
+                entries = DIR_CONTENTS.setdefault(parent, [])
+                if not any(e[2] == name for e in entries):
+                    entries.append(("-rw-r--r--", self._username or "ubuntu", name))
 
     def _cmd_rm(self, args: list[str]) -> None:
         files = [a for a in args if not a.startswith("-")]
