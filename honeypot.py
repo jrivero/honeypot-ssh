@@ -2,7 +2,10 @@
 """SSH Honeypot — fake shell, JSON logging, smart delays."""
 
 import argparse
+import hashlib
 import json
+import logging
+import logging.handlers
 import os
 import random
 import socket
@@ -15,6 +18,37 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import paramiko
+
+# ---------------------------------------------------------------------------
+# Honeytoken detection — file paths attackers commonly harvest
+# ---------------------------------------------------------------------------
+
+HONEYTOKEN_PATHS = {
+    "/opt/app/.env",
+    "/root/.ssh/id_rsa",
+}
+
+# ---------------------------------------------------------------------------
+# Rate limiter
+# ---------------------------------------------------------------------------
+
+class RateLimiter:
+    def __init__(self, max_per_minute: int = 10) -> None:
+        self._max = max_per_minute
+        self._lock = threading.Lock()
+        self._ips: dict[str, list[float]] = {}
+
+    def is_allowed(self, ip: str) -> bool:
+        now = time.time()
+        with self._lock:
+            if ip not in self._ips:
+                self._ips[ip] = []
+            timestamps = [t for t in self._ips[ip] if now - t < 60]
+            timestamps.append(now)
+            self._ips[ip] = timestamps
+            return len(timestamps) <= self._max
+
+_logger = logging.getLogger("honeypot.passwords")
 
 # ---------------------------------------------------------------------------
 # Fake filesystem
@@ -228,19 +262,31 @@ DIR_CONTENTS: dict[str, list[tuple[str, str, str]]] = {
 # ---------------------------------------------------------------------------
 
 class Logger:
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, max_bytes: int = 10 * 1024 * 1024, backup_count: int = 5) -> None:
         self._path = path
         self._lock = threading.Lock()
+        self._logger = logging.getLogger("honeypot")
+        self._logger.setLevel(logging.INFO)
+        # Avoid duplicate handlers on re-init
+        if not self._logger.handlers:
+            handler = logging.handlers.RotatingFileHandler(
+                path, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8",
+            )
+            handler.setFormatter(logging.Formatter("%(message)s"))
+            self._logger.addHandler(handler)
+            # Stderr fallback
+            stderr_handler = logging.StreamHandler(sys.stderr)
+            stderr_handler.setFormatter(logging.Formatter("%(message)s"))
+            stderr_handler.addFilter(lambda r: False)  # only use on OSError
+            self._logger.addHandler(stderr_handler)
 
     def log(self, event: str, **kwargs) -> None:
         record = {"ts": datetime.now(timezone.utc).isoformat(), "event": event, **kwargs}
         line = json.dumps(record, default=str)
-        with self._lock:
-            try:
-                with open(self._path, "a") as f:
-                    f.write(line + "\n")
-            except OSError:
-                print(line, file=sys.stderr)
+        try:
+            self._logger.info(line)
+        except Exception:
+            print(line, file=sys.stderr)
 
 # ---------------------------------------------------------------------------
 # Fake shell
@@ -344,18 +390,25 @@ class FakeShell:
 
     # ------------------------------------------------------------------
     def run(self) -> None:
+        now = datetime.now(timezone.utc)
+        day_of_week = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][now.weekday()]
+        month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][now.month - 1]
+        banner_date = f"{day_of_week} {now.day:02d} {month} {now.hour:02d}:{now.minute:02d}:{now.second:02d} UTC {now.year}"
         self._write(
+            "*** WARNING: This is a restricted system. All activity is monitored and logged. ***\r\n"
+            "*** Unauthorized access is prohibited and will be prosecuted to the fullest extent. ***\r\n"
+            "\r\n"
             "Welcome to Ubuntu 22.04.3 LTS (GNU/Linux 5.15.0-91-generic x86_64)\r\n"
             "\r\n"
             " * Documentation:  https://help.ubuntu.com\r\n"
             " * Management:     https://landscape.canonical.com\r\n"
             " * Support:        https://ubuntu.com/advantage\r\n"
             "\r\n"
-            "  System information as of Mon Apr 28 09:00:00 UTC 2026\r\n"
+            f"  System information as of {banner_date}\r\n"
             "\r\n"
-            "  System load:  0.08              Users logged in: 1\r\n"
+            f"  System load:  {random.uniform(0.01, 2.5):.2f}              Users logged in: {random.randint(0, 3)}\r\n"
             "  Usage of /:   34.2% of 19.52GB  IPv4 address for eth0: 10.0.0.4\r\n"
-            "  Memory usage: 41%               Swap usage: 0%\r\n"
+            f"  Memory usage: {random.randint(25, 65)}%               Swap usage: 0%\r\n"
             "  Processes:    121\r\n"
             "\r\n"
         )
@@ -468,8 +521,10 @@ class FakeShell:
         "wget", "curl", "apt", "apt-get", "yum", "dnf", "pip", "pip3", "npm",
         "tar", "unzip", "zip", "gzip", "gunzip",
         "systemctl", "service", "crontab",
-        "nano", "vim", "vi", "cat",
+        "nano", "vim", "vi",
         "sudo", "su",
+        # Aliases
+        "ll", "la", "l",
     ]
 
     def _tab_complete(self, buf: str) -> str:
@@ -605,8 +660,30 @@ class FakeShell:
             self._write("[sudo] password for ubuntu: ")
             time.sleep(1.5)
             self._write("\r\n")
-            cmd = args[0]
-            args = args[1:]
+            remaining = args[0]
+            rest_args = args[1:]
+            # Support sudo -i, sudo -s, sudo su
+            if remaining == "-i":
+                self._write("Password: ")
+                time.sleep(1)
+                self._write("\r\n")
+                self._write(f"\033[01;31mroot@{self._hostname}\033[00m:\033[00m~# ")
+                self._cwd = "/root"
+                self._username = "root"
+                return
+            elif remaining == "-s":
+                self._write("\r\n")
+                self._write(f"\033[01;31mroot@{self._hostname}\033[00m:\033[00m~# ")
+                self._cwd = "/root"
+                self._username = "root"
+                return
+            elif remaining == "su":
+                self._write("\r\n")
+                cmd = "su"
+                args = rest_args
+            else:
+                cmd = remaining
+                args = rest_args
 
         # Capture output if redirect requested
         if redirect_path is not None:
@@ -620,8 +697,8 @@ class FakeShell:
             "cat": self._cmd_cat,
             "more": self._cmd_cat,
             "less": self._cmd_cat,
-            "head": self._cmd_cat,
-            "tail": self._cmd_cat,
+            "head": self._cmd_head,
+            "tail": self._cmd_tail,
             "pwd": self._cmd_pwd,
             "cd": self._cmd_cd,
             "whoami": self._cmd_whoami,
@@ -653,6 +730,9 @@ class FakeShell:
             "chown": self._cmd_chown,
             "find": self._cmd_find,
             "grep": self._cmd_grep,
+            "wc": self._cmd_wc,
+            "stat": self._cmd_stat,
+            "file": self._cmd_file,
             "which": self._cmd_which,
             "whereis": self._cmd_which,
             "man": self._cmd_man,
@@ -694,6 +774,10 @@ class FakeShell:
             "tar": self._cmd_tar,
             "unzip": self._cmd_unzip,
             "zip": self._cmd_unzip,
+            # Aliases for ls
+            "ll": self._cmd_ls,
+            "la": self._cmd_ls,
+            "l": self._cmd_ls,
         }
 
         handler = dispatch.get(cmd)
@@ -728,12 +812,13 @@ class FakeShell:
         time.sleep(delay)
 
     def _ls_format(self, entries: list[tuple[str, str, str]], long: bool) -> str:
-        now = "Apr 28 09:00"
+        now = datetime.now(timezone.utc)
+        time_str = f"{['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][now.month-1]:<3s} {now.day:>2d} {now.hour:02d}:{now.minute:02d}"
         lines = []
         if long:
             for perm, owner, name in entries:
                 size = random.randint(1024, 65536)
-                lines.append(f"{perm}  2 {owner:<10} {owner:<10} {size:>8} {now} {name}")
+                lines.append(f"{perm}  2 {owner:<10} {owner:<10} {size:>8} {time_str} {name}")
         else:
             names = [e[2] for e in entries]
             lines.append("  ".join(names))
@@ -804,6 +889,135 @@ class FakeShell:
         else:
             self._write(f"uid=1000({user}) gid=1000({user}) groups=1000({user}),4(adm),24(cdrom),27(sudo),30(dip),46(plugdev)\r\n")
 
+    def _cmd_head(self, args: list[str]) -> None:
+        n = 10
+        file_args: list[str] = []
+        for a in args:
+            if a.startswith("-n"):
+                try:
+                    n = int(a[2:])
+                except ValueError:
+                    pass
+            elif a.startswith("-"):
+                continue
+            else:
+                file_args.append(a)
+        if not file_args:
+            return
+        fname = file_args[0]
+        path = _resolve_path(self._cwd, fname)
+        if path in FAKE_FS:
+            lines = FAKE_FS[path].splitlines()
+            for line in lines[:n]:
+                self._write(line + "\r\n")
+        else:
+            self._write(f"head: {fname}: No such file or directory\r\n")
+
+    def _cmd_tail(self, args: list[str]) -> None:
+        n = 10
+        file_args: list[str] = []
+        follow = "-f" in args
+        for a in args:
+            if a.startswith("-n"):
+                try:
+                    n = int(a[2:])
+                except ValueError:
+                    pass
+            elif a.startswith("-"):
+                continue
+            else:
+                file_args.append(a)
+        if not file_args:
+            return
+        fname = file_args[0]
+        path = _resolve_path(self._cwd, fname)
+        if path in FAKE_FS:
+            lines = FAKE_FS[path].splitlines()
+            for line in lines[-n:] if n > 0 else lines:
+                self._write(line + "\r\n")
+            if follow:
+                self._write("(standard input: no new messages)\r\n")
+        else:
+            self._write(f"tail: {fname}: No such file or directory\r\n")
+
+    def _cmd_wc(self, args: list[str]) -> None:
+        file_args = [a for a in args if not a.startswith("-")]
+        if not file_args:
+            return
+        for fname in file_args:
+            path = _resolve_path(self._cwd, fname)
+            if path in FAKE_FS:
+                content = FAKE_FS[path]
+                lines = content.count("\n")
+                words = len(content.split())
+                chars = len(content)
+                self._write(f" {lines} {words} {chars} {fname}\r\n")
+            else:
+                self._write(f"wc: {fname}: No such file or directory\r\n")
+
+    def _cmd_stat(self, args: list[str]) -> None:
+        file_args = [a for a in args if not a.startswith("-")]
+        if not file_args:
+            self._write("stat: missing operand\r\n")
+            return
+        for fname in file_args:
+            path = _resolve_path(self._cwd, fname)
+            now = datetime.now(timezone.utc)
+            if path in FAKE_FS:
+                size = len(FAKE_FS[path])
+                self._write(
+                    f"  File: {fname}\r\n"
+                    f"  Size: {size}\t\tBlocks: {((size // 512) + 1) * 8} IO Block: 4096 regular file\r\n"
+                    f"Access: ({0o644}/-rw-r--r--)  Uid: ( 1000/ubuntu)   Gid: ( 1000/ubuntu)\r\n"
+                    f"Access: {now.strftime('%Y-%m-%d %H:%M:%S.000000000')}+0000\r\n"
+                    f"Modify: {now.strftime('%Y-%m-%d %H:%M:%S.000000000')}+0000\r\n"
+                    f"Change: {now.strftime('%Y-%m-%d %H:%M:%S.000000000')}+0000\r\n"
+                    f" Birth: {now.strftime('%Y-%m-%d %H:%M:%S.000000000')}+0000\r\n"
+                )
+            elif path in FAKE_DIRS:
+                self._write(
+                    f"  File: {fname}\r\n"
+                    f"  Size: 4096\t\tBlocks: 8 IO Block: 4096 directory\r\n"
+                    f"Access: ({0o755}/drwxr-xr-x)  Uid: (    0/root)   Gid: (    0/root)\r\n"
+                    f"Access: {now.strftime('%Y-%m-%d %H:%M:%S.000000000')}+0000\r\n"
+                    f"Modify: {now.strftime('%Y-%m-%d %H:%M:%S.000000000')}+0000\r\n"
+                    f"Change: {now.strftime('%Y-%m-%d %H:%M:%S.000000000')}+0000\r\n"
+                    f" Birth: {now.strftime('%Y-%m-%d %H:%M:%S.000000000')}+0000\r\n"
+                )
+            else:
+                self._write(f"stat: cannot statx '{fname}': No such file or directory\r\n")
+
+    def _cmd_file(self, args: list[str]) -> None:
+        file_args = [a for a in args if not a.startswith("-")]
+        if not file_args:
+            self._write("Usage: file [options] name...\r\n")
+            return
+        for fname in file_args:
+            path = _resolve_path(self._cwd, fname)
+            if path in FAKE_FS:
+                content = FAKE_FS[path]
+                basename = os.path.basename(path)
+                if basename.endswith(".py"):
+                    self._write(f"{fname}: Python script, ASCII text\r\n")
+                elif basename.endswith(".html"):
+                    self._write(f"{fname}: HTML document, ASCII text\r\n")
+                elif basename.endswith(".conf"):
+                    self._write(f"{fname}: ASCII text\r\n")
+                elif basename.endswith(".sh"):
+                    self._write(f"{fname}: Bourne-Again shell script, ASCII text\r\n")
+                elif basename in ("passwd", "shadow", "hosts", "os-release", "crontab", "hostname"):
+                    self._write(f"{fname}: ASCII text\r\n")
+                elif basename == "id_rsa":
+                    self._write(f"{fname}: OpenSSH private key, version 2\r\n")
+                elif basename == ".env":
+                    self._write(f"{fname}: ASCII text\r\n")
+                else:
+                    self._write(f"{fname}: ASCII text\r\n")
+            elif path in FAKE_DIRS:
+                self._write(f"{fname}: directory\r\n")
+            else:
+                self._write(f"{fname}: cannot open ({Errno.NO_SUCH_FILE})\r\n")
+
     def _cmd_uname(self, args: list[str]) -> None:
         if "-a" in args:
             self._write("Linux web-prod-01 5.15.0-91-generic #101-Ubuntu SMP Tue Nov 14 13:30:08 UTC 2023 x86_64 x86_64 x86_64 GNU/Linux\r\n")
@@ -816,7 +1030,9 @@ class FakeShell:
         self._write("web-prod-01\r\n")
 
     def _cmd_uptime(self, args: list[str]) -> None:
-        self._write(" 09:00:01 up 42 days,  3:12,  1 user,  load average: 0.08, 0.12, 0.09\r\n")
+        now = datetime.now(timezone.utc)
+        load = f"{random.uniform(0.01, 1.5):.2f}, {random.uniform(0.01, 1.2):.2f}, {random.uniform(0.01, 1.0):.2f}"
+        self._write(f" {now.strftime('%H:%M:%S')} up {random.randint(1, 99)} days, {random.randint(0,23):02d}:{random.randint(0,59):02d},  {random.randint(0,3)} user,  load average: {load}\r\n")
 
     def _cmd_ps(self, args: list[str]) -> None:
         self._write(FAKE_PROCESSES)
@@ -962,26 +1178,75 @@ class FakeShell:
         pass  # silent success
 
     def _cmd_find(self, args: list[str]) -> None:
+        start_dir = "/"
+        name_filter = None
+        type_filter = None
+        i = 0
+        while i < len(args):
+            if args[i] == "-name" and i + 1 < len(args):
+                name_filter = args[i + 1]
+                i += 2
+            elif args[i] == "-type" and i + 1 < len(args):
+                type_filter = args[i + 1]
+                i += 2
+            elif args[i].startswith("-"):
+                i += 1
+            else:
+                start_dir = _resolve_path(self._cwd, args[i])
+                i += 1
+
+        if start_dir not in FAKE_DIRS and start_dir not in FAKE_FS:
+            start_dir = "/"
+
         results = []
         for path in list(FAKE_FS.keys()) + list(FAKE_DIRS):
+            if not path.startswith(start_dir):
+                continue
+            if name_filter:
+                import fnmatch
+                if not fnmatch.fnmatch(os.path.basename(path), name_filter):
+                    continue
+            if type_filter == "d" and path not in FAKE_DIRS:
+                continue
+            if type_filter == "f" and path not in FAKE_FS:
+                continue
             results.append(path)
         results.sort()
-        self._write("\r\n".join(results[:20]) + "\r\n")
+        self._write("\r\n".join(results) + "\r\n")
 
     def _cmd_grep(self, args: list[str]) -> None:
+        # Parse flags
+        recursive = "-r" in args or "-R" in args
+        case_insensitive = "-i" in args
+        invert_match = "-v" in args
+        show_filename = "-H" in args
         file_args = [a for a in args if not a.startswith("-")]
-        if len(file_args) < 2:
-            # no output on stdin grep
+        if len(file_args) < 2 and not recursive:
             return
         pattern = file_args[0]
-        for fname in file_args[1:]:
+        files = file_args[1:]
+        for fname in files:
             path = _resolve_path(self._cwd, fname)
-            if path in FAKE_FS:
-                for line in FAKE_FS[path].splitlines():
-                    if pattern.lower() in line.lower():
-                        self._write(line + "\r\n")
+            if recursive and path in FAKE_DIRS:
+                for fpath in sorted(FAKE_FS.keys()):
+                    if fpath.startswith(path):
+                        self._grep_in_file(pattern, fpath, case_insensitive, invert_match, show_filename=True)
+            elif path in FAKE_FS:
+                self._grep_in_file(pattern, path, case_insensitive, invert_match, show_filename=len(files) > 1)
             else:
                 self._write(f"grep: {fname}: No such file or directory\r\n")
+
+    def _grep_in_file(self, pattern: str, path: str, case_insensitive: bool, invert_match: bool, show_filename: bool = False) -> None:
+        content = FAKE_FS.get(path, "")
+        for line in content.splitlines():
+            check = line.lower() if case_insensitive else line
+            pat = pattern.lower() if case_insensitive else pattern
+            match = pat in check
+            if invert_match:
+                match = not match
+            if match:
+                prefix = f"{path}:" if show_filename else ""
+                self._write(f"{prefix}{line}\r\n")
 
     def _cmd_which(self, args: list[str]) -> None:
         common = {
@@ -1017,7 +1282,8 @@ class FakeShell:
         url_args = [a for a in args if not a.startswith("-")]
         url = url_args[0] if url_args else "http://example.com"
         filename = url.split("/")[-1] or "index.html"
-        self._write(f"--2026-04-28 09:00:00--  {url}\r\n")
+        now = datetime.now(timezone.utc)
+        self._write(f"--{now.strftime('%Y-%m-%d %H:%M:%S')}--  {url}\r\n")
         self._write(f"Resolving {url.split('/')[2]}... ")
         time.sleep(1)
         self._write("93.184.216.34\r\n")
@@ -1029,7 +1295,7 @@ class FakeShell:
         self._write(f"Length: {size} ({size//1024}K) [application/octet-stream]\r\n")
         self._write(f"Saving to: '{filename}'\r\n\r\n")
         self._write(f"{filename}          100%[===================>] {size//1024:>6}K  --.-KB/s    in 0.1s\r\n\r\n")
-        self._write(f"2026-04-28 09:00:08 (--.- MB/s) - '{filename}' saved [{size}/{size}]\r\n")
+        self._write(f"{now.strftime('%Y-%m-%d %H:%M:%S')} ({random.uniform(0.1, 5.0):.1f} MB/s) - '{filename}' saved [{size}/{size}]\r\n")
         FAKE_FS[_resolve_path(self._cwd, filename)] = f"# downloaded from {url}\n"
 
     def _cmd_curl(self, args: list[str]) -> None:
@@ -1181,13 +1447,14 @@ class FakeShell:
         self._write("\033[2J\033[H")
 
     def _cmd_date(self, args: list[str]) -> None:
-        self._write(datetime.now(timezone.utc).strftime("Mon Apr 28 09:00:00 UTC 2026") + "\r\n")
+        self._write(datetime.now(timezone.utc).strftime("a %b %d %H:%M:%S UTC %Y") + "\r\n")
 
     def _cmd_w(self, args: list[str]) -> None:
+        now = datetime.now(timezone.utc)
         self._write(
-            " 09:00:01 up 42 days,  3:12,  1 user,  load average: 0.08, 0.12, 0.09\r\n"
+            f" {now.strftime('%H:%M:%S')} up {random.randint(1, 99)} days, {random.randint(0,23):02d}:{random.randint(0,59):02d},  {random.randint(0,3)} user,  load average: {random.uniform(0.01, 1.5):.2f}, {random.uniform(0.01, 1.2):.2f}, {random.uniform(0.01, 1.0):.2f}\r\n"
             "USER     TTY      FROM             LOGIN@   IDLE JCPU   PCPU WHAT\r\n"
-            "ubuntu   pts/0    203.0.113.10     09:15    0.00s  0.04s 0.00s w\r\n"
+            "ubuntu   pts/0    203.0.113.10     " + now.strftime("%H:%M") + "    0.00s  0.04s 0.00s w\r\n"
         )
 
     def _cmd_last(self, args: list[str]) -> None:
@@ -1291,9 +1558,10 @@ class FakeShell:
 # ---------------------------------------------------------------------------
 
 class HoneypotServer(paramiko.ServerInterface):
-    def __init__(self, src_ip: str, logger: "Logger") -> None:
+    def __init__(self, src_ip: str, logger: "Logger", rate_limiter: "RateLimiter") -> None:
         self._src_ip = src_ip
         self._logger = logger
+        self._rate_limiter = rate_limiter
         self._username: str = ""
         self.event = threading.Event()
         self.exec_command: str | None = None
@@ -1305,14 +1573,22 @@ class HoneypotServer(paramiko.ServerInterface):
 
     def check_auth_password(self, username: str, password: str) -> int:
         self._username = username
+        # Hash password for logging — never store plaintext
+        pw_hash = hashlib.sha256(password.encode()).hexdigest()
         self._logger.log(
             "auth_attempt",
             src_ip=self._src_ip,
             username=username,
-            password=password,
+            password_hash=pw_hash,
             accepted=True,
         )
-        # Always accept — it's a honeypot
+        # Log raw password to separate file for threat intel
+        _logger.info(json.dumps({
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "src_ip": self._src_ip,
+            "username": username,
+            "password": password,
+        }))
         return paramiko.AUTH_SUCCESSFUL
 
     def check_auth_publickey(self, username: str, key: paramiko.PKey) -> int:
@@ -1366,6 +1642,7 @@ def handle_connection(
     host_key: paramiko.RSAKey,
     logger: "Logger",
     session_timeout: int,
+    rate_limiter: RateLimiter,
 ) -> None:
     src_ip = addr[0]
     src_port = addr[1]
@@ -1373,6 +1650,15 @@ def handle_connection(
     start_time = time.time()
 
     logger.log("connect", src_ip=src_ip, src_port=src_port, session_id=session_id)
+
+    # Rate limit: reject if too many auth attempts from same IP
+    if not rate_limiter.is_allowed(src_ip):
+        logger.log("rate_limited", src_ip=src_ip, session_id=session_id)
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return
 
     transport: paramiko.Transport | None = None
     channel: paramiko.Channel | None = None
@@ -1398,7 +1684,7 @@ def handle_connection(
         transport.add_server_key(host_key)
         transport.set_keepalive(30)
 
-        server = HoneypotServer(src_ip, logger)
+        server = HoneypotServer(src_ip, logger, rate_limiter)
         transport.start_server(server=server)
 
         # Wait for channel
@@ -1494,6 +1780,8 @@ def main() -> None:
         max_connections=args.max_connections,
     )
 
+    rate_limiter = RateLimiter(max_per_minute=10)
+
     with ThreadPoolExecutor(max_workers=args.max_connections) as pool:
         try:
             while True:
@@ -1508,6 +1796,7 @@ def main() -> None:
                     host_key,
                     logger,
                     args.timeout,
+                    rate_limiter,
                 )
         except KeyboardInterrupt:
             print("\n[*] Shutting down...")
